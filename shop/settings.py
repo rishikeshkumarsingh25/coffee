@@ -1,12 +1,12 @@
 
 """
 Django settings for shop project.
-Production-ready configuration for Render + Aiven MySQL.
+Production-ready configuration for Render + TiDB Cloud / MySQL.
 """
 
 import os
 from pathlib import Path
-from decouple import config, Csv
+from decouple import config, Config, Csv, RepositoryEnv
 
 # =====================================
 # BASE DIRECTORY
@@ -140,7 +140,26 @@ TEMPLATES = [
 # DATABASE CONFIGURATION
 # =====================================
 
-DB_ENGINE = config('DB_ENGINE', default='mysql').lower()
+_env_file = BASE_DIR / '.env'
+_local_config = (
+    Config(RepositoryEnv(str(_env_file)))
+    if (_env_file.is_file() and not os.environ.get('RENDER'))
+    else None
+)
+
+def _db_config(key, default=None, cast=str):
+    if _local_config is not None:
+        if key == 'DB_ENGINE' and os.environ.get('DB_ENGINE', '').lower() == 'sqlite3':
+            return 'sqlite3'
+        try:
+            value = _local_config.repository[key]
+            if value != '':
+                return _local_config._cast_boolean(value) if cast is bool else cast(value)
+        except KeyError:
+            pass
+    return config(key, default=default, cast=cast)
+
+DB_ENGINE = _db_config('DB_ENGINE', default='tidb').lower()
 
 if DB_ENGINE == 'sqlite3':
 
@@ -151,16 +170,19 @@ if DB_ENGINE == 'sqlite3':
         }
     }
 
-elif DB_ENGINE == 'mysql':
+elif DB_ENGINE in ('mysql', 'tidb'):
 
-    DB_NAME = config('DB_NAME', default='')
-    DB_USER = config('DB_USER', default='')
-    DB_PASSWORD = config('DB_PASSWORD', default='')
-    DB_HOST = config('DB_HOST', default='')
-    DB_PORT = config('DB_PORT', default=3306, cast=int)
+    DB_NAME = _db_config('DB_NAME', default='')
+    DB_USER = _db_config('DB_USER', default='')
+    DB_PASSWORD = _db_config('DB_PASSWORD', default='')
+    DB_HOST = _db_config('DB_HOST', default='')
+
+    is_tidb = DB_ENGINE == 'tidb' or 'tidbcloud.com' in DB_HOST.lower()
+    default_port = 4000 if is_tidb else 3306
+    DB_PORT = _db_config('DB_PORT', default=default_port, cast=int)
 
     if not all([DB_NAME, DB_USER, DB_PASSWORD, DB_HOST]):
-        # Graceful fallback to sqlite3 during build/collectstatic if MySQL credentials are not yet set
+        # Graceful fallback to sqlite3 during build/collectstatic if DB credentials are not yet set
         DATABASES = {
             'default': {
                 'ENGINE': 'django.db.backends.sqlite3',
@@ -168,21 +190,32 @@ elif DB_ENGINE == 'mysql':
             }
         }
     else:
-        DB_SSL_CA = config(
-            'DB_SSL_CA',
-            default=str(BASE_DIR / 'ca.pem')
-        )
+        DB_SSL = _db_config('DB_SSL', default=True, cast=bool)
+        DB_SSL_CA = _db_config('DB_SSL_CA', default='').strip()
 
         DATABASE_OPTIONS = {
             'charset': 'utf8mb4',
         }
 
-        if DB_SSL_CA and Path(DB_SSL_CA).is_file():
-            DATABASE_OPTIONS['ssl'] = {
-                'ca': DB_SSL_CA,
-            }
-        else:
-            DATABASE_OPTIONS['ssl'] = {}
+        if DB_SSL:
+            if DB_SSL_CA and Path(DB_SSL_CA).is_file():
+                ca_path = DB_SSL_CA
+            elif is_tidb:
+                try:
+                    import certifi
+                    ca_path = certifi.where()
+                except ImportError:
+                    ca_path = ''
+            elif (BASE_DIR / 'ca.pem').is_file():
+                ca_path = str(BASE_DIR / 'ca.pem')
+            else:
+                try:
+                    import certifi
+                    ca_path = certifi.where()
+                except ImportError:
+                    ca_path = ''
+
+            DATABASE_OPTIONS['ssl'] = {'ca': ca_path} if ca_path else {}
 
         DATABASES = {
             'default': {
@@ -200,7 +233,7 @@ elif DB_ENGINE == 'mysql':
 
 else:
     raise ValueError(
-        'Invalid DB_ENGINE. Use mysql or sqlite3.'
+        'Invalid DB_ENGINE. Use tidb, mysql, or sqlite3.'
     )
 
 
